@@ -1,0 +1,65 @@
+# ============================================================
+# .gitignore — Thai Recipe Generator Agent
+# ============================================================
+
+# --- Credentials & secrets ---
+.env
+*.pem
+*.key
+secrets/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+parts/
+var/
+sdist/
+develop-eggs/
+.installed.cfg
+lib/
+lib64/
+.eggs/
+*.whl
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+.virtualenv/
+
+# --- Streamlit ---
+.streamlit/secrets.toml
+
+# --- Jupyter / IPython ---
+.ipynb_checkpoints/
+*.ipynb
+
+# --- IDE & editor artifacts ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- Logs & temp files ---
+*.log
+*.tmp
+*.bak
+logs/
+tmp/
+
+# --- Test artifacts ---
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/

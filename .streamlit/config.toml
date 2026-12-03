@@ -1,0 +1,62 @@
+# .streamlit/config.toml — Thai Recipe AI Chef theme
+# Locked light theme that mirrors the CSS colour palette in app.py:
+#   --thai-gold  : #D4A017   primary accent
+#   --thai-red   : #C0392B   secondary / link
+#   --thai-green : #1A6B3C   chart accent
+#   --thai-cream : #FDF6E3   page background
+#   sidebar      : dark charcoal/espresso (#1C1C1C → #2D1810)
+#   font         : Sarabun (Thai-script-friendly, matches @import in app.py)
+
+[theme]
+base                       = "light"
+
+# ── Accent ────────────────────────────────────────────────────────────────
+primaryColor               = "#D4A017"   # Thai gold — buttons, sliders, active widgets
+linkColor                  = "#C0392B"   # Thai red — hyperlinks & active borders
+
+# ── Main-area surfaces ─────────────────────────────────────────────────────
+backgroundColor            = "#FDF6E3"   # Warm Thai cream — matches .stApp gradient start
+secondaryBackgroundColor   = "#F8F4EE"   # --surface-alt — widget panels, expanders
+textColor                  = "#1C1C1C"   # --text-primary
+borderColor                = "#E8DCC8"   # --border
+
+# ── Semantic palette ───────────────────────────────────────────────────────
+redColor                   = "#C0392B"   # Thai red
+orangeColor                = "#D4A017"   # re-use gold for orange slot
+yellowColor                = "#D4A017"   # Thai gold
+greenColor                 = "#1A6B3C"   # Thai green
+blueColor                  = "#1A6B3C"   # closest IBM-safe blue-ish
+
+# ── Typography ─────────────────────────────────────────────────────────────
+# Sarabun: same family the CSS @import loads; supports Thai script.
+font                       = "Sarabun:https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;600;700&display=swap"
+headingFont                = "Sarabun:https://fonts.googleapis.com/css2?family=Sarabun:wght@600;700&display=swap"
+baseFontSize               = 15          # matches the 15px body size in app.py CSS
+linkUnderline              = false
+
+# ── Shape ─────────────────────────────────────────────────────────────────
+baseRadius                 = "8px"       # --radius-sm from app.py CSS
+buttonRadius               = "8px"
+showWidgetBorder           = true
+showSidebarBorder          = true        # gold border on sidebar (also set in CSS)
+
+# ── Spacing ────────────────────────────────────────────────────────────────
+paddingTop                 = "1rem"
+paddingBottom              = "2rem"
+
+# ── Chart brand palette ────────────────────────────────────────────────────
+# Primary: gold → red → green → earthy tones matching Thai cuisine palette
+chartCategoricalColors     = ["#D4A017", "#C0392B", "#1A6B3C", "#8B6914", "#7B241C", "#145A32", "#6E2F1A"]
+
+# ── Sidebar — dark espresso matching the CSS gradient #1C1C1C → #2D1810 ───
+[theme.sidebar]
+backgroundColor            = "#1C1C1C"   # sidebar gradient start
+secondaryBackgroundColor   = "#2D1810"   # sidebar gradient end / widget panels
+textColor                  = "#F5F0E8"   # off-white — matches CSS [data-testid="stSidebar"] *
+codeTextColor              = "#F5F0E8"
+codeBackgroundColor        = "#2D1810"
+borderColor                = "#D4A017"   # --thai-gold border on sidebar
+primaryColor               = "#D4A017"   # gold sliders, active controls in sidebar
+linkColor                  = "#D4A017"   # gold links inside sidebar
+paddingTop                 = "0.75rem"
+paddingBottom              = "1rem"

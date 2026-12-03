@@ -1,0 +1,27 @@
+# ============================================================
+# requirements.txt — Thai Recipe Generator Agent
+# ============================================================
+# Install with:  pip install -r requirements.txt
+# ============================================================
+
+# --- Streamlit UI framework ---
+streamlit>=1.35.0
+
+# --- HTTP client (Watsonx Orchestrate & IAM API calls) ---
+requests>=2.31.0
+
+# --- Environment variable loading from .env ---
+python-dotenv>=1.0.0
+
+# --- Data handling / JSON schema validation ---
+pydantic>=2.5.0
+
+# --- Markdown rendering helpers (recipe formatting) ---
+# (Streamlit already bundles markdown; this adds extras)
+markdown>=3.5.0
+
+# --- Retry logic for transient API failures ---
+tenacity>=8.2.0
+
+# --- Date/time utilities for session timestamps ---
+python-dateutil>=2.8.2
