@@ -64,9 +64,7 @@ load_dotenv()
 # Configuration — read once at module level so hot-reload doesn't re-fetch
 # ---------------------------------------------------------------------------
 IBM_CLOUD_API_KEY: str       = os.getenv("IBM_CLOUD_API_KEY", "")
-IBM_CLOUD_PROJECT_ID: str    = os.getenv("IBM_CLOUD_PROJECT_ID", "")
 IBM_CLOUD_REGION_URL: str    = os.getenv("IBM_CLOUD_REGION_URL", "https://us-south.ml.cloud.ibm.com")
-WXO_API_KEY: str             = os.getenv("WATSONX_ORCHESTRATE_API_KEY", "")
 WXO_URL: str                 = os.getenv("WATSONX_ORCHESTRATE_URL", "").rstrip("/")
 AGENT_UUID: str              = os.getenv("AGENT_UUID", "")
 APP_TITLE: str               = os.getenv("APP_TITLE", "Thai Recipe AI Chef")
@@ -190,7 +188,7 @@ def _get_auth_headers() -> dict:
         WatsonxOrchestrateError: if the IAM token exchange fails.
     """
     try:
-        token = get_valid_iam_token() if IBM_CLOUD_API_KEY else WXO_API_KEY
+        token = get_valid_iam_token()
     except IBMAuthError as exc:
         raise WatsonxOrchestrateError(f"IAM token exchange failed: {exc}") from exc
     return {
@@ -657,7 +655,6 @@ def check_configuration() -> bool:
     """
     missing = []
     if not IBM_CLOUD_API_KEY:   missing.append("IBM_CLOUD_API_KEY")
-    if not WXO_API_KEY:         missing.append("WATSONX_ORCHESTRATE_API_KEY")
     if not WXO_URL:             missing.append("WATSONX_ORCHESTRATE_URL")
     if not AGENT_UUID:          missing.append("AGENT_UUID")
 

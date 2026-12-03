@@ -113,10 +113,8 @@ Open `.env` in your editor and fill in every value:
 
 ```dotenv
 IBM_CLOUD_API_KEY=<your IBM Cloud API key>
-IBM_CLOUD_PROJECT_ID=<your Watsonx project ID>
 IBM_CLOUD_REGION_URL=https://us-south.ml.cloud.ibm.com
 
-WATSONX_ORCHESTRATE_API_KEY=<your Orchestrate API key>
 WATSONX_ORCHESTRATE_URL=https://api.us-south.ws.watsonxorchestrate.ibm.com
 
 AGENT_UUID=<UUID of the deployed Thai Recipe agent>
@@ -124,7 +122,6 @@ AGENT_UUID=<UUID of the deployed Thai Recipe agent>
 
 > **Finding your credentials:**
 > - **IBM_CLOUD_API_KEY** — IBM Cloud Console → Manage → Access → API keys
-> - **IBM_CLOUD_PROJECT_ID** — Watsonx.ai project settings
 > - **WATSONX_ORCHESTRATE_URL** — Your Orchestrate instance details page
 > - **AGENT_UUID** — Watsonx Orchestrate UI → Agents → Select agent → Details
 
@@ -144,10 +141,8 @@ All settings live in `.env` (never commit this file).
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `IBM_CLOUD_API_KEY` | ✅ | — | IBM Cloud platform API key for IAM authentication |
-| `IBM_CLOUD_PROJECT_ID` | ✅ | — | Watsonx project identifier |
+| `IBM_CLOUD_API_KEY` | ✅ | — | IBM Cloud platform API key — used for IAM token exchange and Orchestrate authentication |
 | `IBM_CLOUD_REGION_URL` | ✅ | `https://us-south.ml.cloud.ibm.com` | IBM Cloud regional ML endpoint |
-| `WATSONX_ORCHESTRATE_API_KEY` | ✅ | — | Watsonx Orchestrate instance API key |
 | `WATSONX_ORCHESTRATE_URL` | ✅ | — | Watsonx Orchestrate base URL |
 | `AGENT_UUID` | ✅ | — | UUID of the deployed RAG agent |
 | `APP_TITLE` | ❌ | `Thai Recipe AI Chef` | Display name in the browser tab |
@@ -202,23 +197,18 @@ IBM_CLOUD_API_KEY
        ▼  POST /identity/token (grant_type=apikey)
   IBM IAM ──► Bearer token (valid ~60 min, cached in session state)
                     │
-                    └─► (used as proof-of-identity for IBM Cloud services)
-
-WATSONX_ORCHESTRATE_API_KEY
-       │
-       └─► Authorization: Bearer header on every Orchestrate API call
+                    └─► Authorization: Bearer <token> on every Orchestrate API call
 ```
 
-> The application uses **two separate API keys**: the IBM Cloud API key is used to mint IAM tokens (for IBM Cloud service-level authentication), while the Watsonx Orchestrate API key authenticates directly against the Orchestrate Chat API endpoint.
+> A single `IBM_CLOUD_API_KEY` is exchanged for a short-lived IAM JWT at startup. That JWT is then used as the Bearer token on all Orchestrate API calls.
 
 ### Orchestrate Chat API Request
 
 ```http
 POST /v1/chat/{AGENT_UUID}
 Host: api.us-south.ws.watsonxorchestrate.ibm.com
-Authorization: Bearer {WATSONX_ORCHESTRATE_API_KEY}
+Authorization: Bearer {IAM_TOKEN}
 Content-Type: application/json
-X-IBM-Project-ID: {IBM_CLOUD_PROJECT_ID}
 
 {
   "thread_id": "uuid-per-session",
