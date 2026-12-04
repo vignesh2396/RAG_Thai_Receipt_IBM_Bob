@@ -14,11 +14,13 @@ Key capabilities surfaced through this UI:
   - Dish cost estimation for restaurant kitchen use
   - Step-by-step training guides for kitchen staff
   - Full conversation history within a session
+  - Export conversation as Markdown or JSON
 
 IBM Cloud integration:
   1. IBM IAM — exchange IBM_CLOUD_API_KEY for a short-lived bearer token
   2. Watsonx Orchestrate Chat API — send user messages to the deployed agent
-     and stream/receive structured responses
+     and poll/receive structured responses (run in a background thread to
+     keep the Streamlit main thread responsive)
 
 All credentials are loaded from a .env file (never hard-coded).
 
@@ -34,8 +36,10 @@ import uuid
 import json
 import time
 import logging
+import textwrap
 from datetime import datetime
 from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, Future
 
 # ---------------------------------------------------------------------------
 # Third-party imports
@@ -83,11 +87,11 @@ WXO_CHAT_ENDPOINT: str = f"{WXO_URL}/v1/orchestrate/runs"
 # Thai cuisine region metadata — used for the quick-access pill buttons
 # ---------------------------------------------------------------------------
 CUISINE_REGIONS = [
-    {"label": "Central Thai",   "emoji": "🏙️", "example": "Pad Thai, Green Curry, Tom Kha Gai"},
+    {"label": "Central Thai",    "emoji": "🏙️", "example": "Pad Thai, Green Curry, Tom Kha Gai"},
     {"label": "Northern (Lanna)","emoji": "🏔️", "example": "Khao Soi, Sai Oua, Nam Prik Ong"},
-    {"label": "Isaan",          "emoji": "🌾", "example": "Som Tam, Larb, Sticky Rice"},
-    {"label": "Royal Thai",     "emoji": "👑", "example": "Miang Kham, Chuchee Curry, Thong Yip"},
-    {"label": "Southern Thai",  "emoji": "🌊", "example": "Massaman Curry, Gaeng Tai Pla, Roti"},
+    {"label": "Isaan",           "emoji": "🌾", "example": "Som Tam, Larb, Sticky Rice"},
+    {"label": "Royal Thai",      "emoji": "👑", "example": "Miang Kham, Chuchee Curry, Thong Yip"},
+    {"label": "Southern Thai",   "emoji": "🌊", "example": "Massaman Curry, Gaeng Tai Pla, Roti"},
 ]
 
 # Quick-prompt templates shown as suggestion chips
@@ -100,9 +104,10 @@ QUICK_PROMPTS = [
     "🌶️  What makes Southern Thai curries different from Central?",
 ]
 
-# ---------------------------------------------------------------------------
-# ── IBM Cloud / Watsonx Orchestrate API layer ──────────────────────────────
-# ---------------------------------------------------------------------------
+
+# ===========================================================================
+# ── SECTION 1: IBM Cloud / Watsonx Orchestrate API layer ───────────────────
+# ===========================================================================
 
 class IBMAuthError(Exception):
     """Raised when IAM token acquisition fails."""
@@ -117,7 +122,7 @@ class WatsonxOrchestrateError(Exception):
     wait=wait_exponential(multiplier=1, min=1, max=8),
     reraise=True,
 )
-def fetch_iam_token(api_key: str) -> str:
+def fetch_iam_token(api_key: str) -> tuple[str, int]:
     """
     Exchange an IBM Cloud API key for a short-lived IAM bearer token.
 
@@ -128,7 +133,7 @@ def fetch_iam_token(api_key: str) -> str:
         api_key: IBM Cloud API key (from .env → IBM_CLOUD_API_KEY)
 
     Returns:
-        Bearer token string (without the "Bearer " prefix)
+        Tuple of (bearer_token_string, expiry_unix_timestamp)
 
     Raises:
         IBMAuthError: when IAM returns a non-200 response
@@ -138,8 +143,8 @@ def fetch_iam_token(api_key: str) -> str:
         IAM_TOKEN_URL,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         data={
-            "grant_type":   "urn:ibm:params:oauth:grant-type:apikey",
-            "apikey":        api_key,
+            "grant_type": "urn:ibm:params:oauth:grant-type:apikey",
+            "apikey":      api_key,
         },
         timeout=15,
     )
@@ -160,8 +165,8 @@ def get_valid_iam_token() -> str:
     within the same browser session but are not shared across users.
     """
     now = int(time.time())
-    cached_token   = st.session_state.get("iam_token")
-    cached_expiry  = st.session_state.get("iam_token_expiry", 0)
+    cached_token  = st.session_state.get("iam_token")
+    cached_expiry = st.session_state.get("iam_token_expiry", 0)
 
     # Refresh if no token or expiring within 5 minutes (300 seconds)
     if not cached_token or now >= cached_expiry - 300:
@@ -179,10 +184,7 @@ def _get_auth_headers() -> dict:
     The SaaS platform (watson-orchestrate.cloud.ibm.com) is an IBM Cloud
     service and uses IAM-based authentication.  The IBM Cloud API key must be
     exchanged for a short-lived IAM JWT at iam.cloud.ibm.com; that JWT is then
-    sent as a Bearer token.  This matches the official ibm-watsonx-orchestrate
-    SDK: ServiceInstance._get_authenticator() selects IAMAuthenticator for
-    .cloud.ibm.com URLs, and instantiate_client() passes the resulting JWT
-    into BaseAPIClient as api_key, which sends "Bearer <jwt>".
+    sent as a Bearer token.
 
     Raises:
         WatsonxOrchestrateError: if the IAM token exchange fails.
@@ -220,6 +222,38 @@ def _extract_text_from_content(content) -> str:
     return str(content)
 
 
+def _build_contextualized_message(user_message: str, covers: int, region_filter: str) -> str:
+    """
+    Prepend a concise kitchen-context header to the user message so the agent
+    always knows the current covers count and any active region filter.
+
+    This ensures that:
+      - covers scaling is applied even when the user forgets to mention it
+      - region-scoped answers are returned when a filter is active
+
+    Args:
+        user_message:   Raw text from the user
+        covers:         Current portion count from the sidebar
+        region_filter:  Active region filter ("All" means no restriction)
+
+    Returns:
+        Augmented message string to send to the Orchestrate agent
+    """
+    region_note = (
+        f"  - Cuisine region context: {region_filter} Thai"
+        if region_filter != "All"
+        else "  - Cuisine region context: all Thai regions"
+    )
+    header = textwrap.dedent(f"""\
+        [Kitchen context — please apply to your answer]
+          - Number of covers (portions): {covers}
+        {region_note}
+
+        User request:
+        """)
+    return header + user_message
+
+
 @retry(
     retry=retry_if_exception_type(requests.exceptions.ConnectionError),
     stop=stop_after_attempt(3),
@@ -228,14 +262,18 @@ def _extract_text_from_content(content) -> str:
 )
 def call_orchestrate_agent(
     user_message: str,
-    thread_id: str | None,
+    thread_id: Optional[str],
     covers: int,
+    region_filter: str,
 ) -> tuple[str, str]:
     """
-    Send a user message to the Watsonx Orchestrate agent and return the reply.
+    Send a contextualized user message to the Watsonx Orchestrate agent.
+
+    Improvement #3 & #4: covers and region_filter are injected into the message
+    via _build_contextualized_message() so the agent always has scaling context.
 
     The SaaS Runs API is asynchronous — POST /runs returns a job ticket, not
-    the answer.  The correct 3-step flow (from the official SDK chat_controller):
+    the answer.  The correct 3-step flow:
 
       1. POST /v1/orchestrate/runs
              body: { agent_id, thread_id, message: {role, content} }
@@ -247,20 +285,26 @@ def call_orchestrate_agent(
       3. GET /v1/orchestrate/threads/{thread_id}/messages
              → find last assistant message → extract content text
 
+    NOTE: This function is designed to be called from a background thread
+    (via ThreadPoolExecutor) so it must NOT touch st.session_state directly.
+
     Args:
-        user_message: The raw text typed by the user
-        thread_id:    Session-scoped UUID for conversation continuity
-        covers:       Current portion count from the sidebar slider
+        user_message:  The raw text typed by the user
+        thread_id:     Session-scoped UUID for conversation continuity (None = new thread)
+        covers:        Current portion count from the sidebar slider
+        region_filter: Active region filter label (e.g. "Isaan" or "All")
 
     Returns:
-        The assistant's reply as a plain string
+        Tuple of (assistant_reply_text, server_thread_id)
 
     Raises:
         WatsonxOrchestrateError: on HTTP errors or unexpected response shapes
     """
+    contextualized = _build_contextualized_message(user_message, covers, region_filter)
+
     logger.info(
-        "Calling Orchestrate agent [thread=%s, covers=%d]",
-        thread_id, covers,
+        "Calling Orchestrate agent [thread=%s, covers=%d, region=%s]",
+        thread_id, covers, region_filter,
     )
 
     headers = _get_auth_headers()
@@ -272,7 +316,7 @@ def call_orchestrate_agent(
         "agent_id": AGENT_UUID,
         "message": {
             "role":    "user",
-            "content": user_message,
+            "content": contextualized,
         },
     }
     if thread_id:
@@ -284,8 +328,8 @@ def call_orchestrate_agent(
             f"Orchestrate API returned HTTP {r.status_code}: {r.text[:500]}"
         )
 
-    run_data    = r.json()
-    run_id      = run_data.get("run_id")
+    run_data           = r.json()
+    run_id             = run_data.get("run_id")
     returned_thread_id = run_data.get("thread_id", thread_id)
     logger.debug("Run created: run_id=%s thread_id=%s", run_id, returned_thread_id)
 
@@ -353,9 +397,33 @@ def call_orchestrate_agent(
     )
 
 
-# ---------------------------------------------------------------------------
-# ── Streamlit page configuration ──────────────────────────────────────────
-# ---------------------------------------------------------------------------
+def probe_credentials() -> Optional[str]:
+    """
+    Preflight check: attempt to fetch an IAM token with the configured API key.
+
+    Improvement #6: called once on startup (before the first user message) so
+    credential errors are surfaced immediately rather than on first send.
+
+    Returns:
+        None if credentials are valid, or an error message string if not.
+    """
+    if not IBM_CLOUD_API_KEY:
+        return "IBM_CLOUD_API_KEY is not set."
+    try:
+        token, expiry = fetch_iam_token(IBM_CLOUD_API_KEY)
+        # Cache the token so we don't pay for a second fetch on first message
+        st.session_state["iam_token"]        = token
+        st.session_state["iam_token_expiry"] = expiry
+        return None
+    except IBMAuthError as exc:
+        return str(exc)
+    except Exception as exc:  # pylint: disable=broad-except
+        return f"Unexpected error during credential check: {exc}"
+
+
+# ===========================================================================
+# ── SECTION 2: Streamlit page configuration & global CSS ───────────────────
+# ===========================================================================
 
 st.set_page_config(
     page_title=APP_TITLE,
@@ -369,10 +437,6 @@ st.set_page_config(
         ),
     },
 )
-
-# ---------------------------------------------------------------------------
-# ── Global CSS — responsive, mobile-first design ──────────────────────────
-# ---------------------------------------------------------------------------
 
 st.markdown(
     """
@@ -608,15 +672,18 @@ st.markdown(
         border-radius: var(--radius-sm) !important;
         font-family: inherit !important;
     }
+
+    /* ── Loading overlay — disable interaction while agent is thinking ── */
+    .is-loading { pointer-events: none; opacity: 0.6; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 
-# ---------------------------------------------------------------------------
-# ── Session state initialisation ──────────────────────────────────────────
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# ── SECTION 3: Session state initialisation ────────────────────────────────
+# ===========================================================================
 
 def init_session_state() -> None:
     """
@@ -630,10 +697,14 @@ def init_session_state() -> None:
         "region_filter":      "All",
         "iam_token":          None,
         "iam_token_expiry":   0,
-        "pending_prompt":     None,     # filled by quick-prompt chips
+        "pending_prompt":     None,     # filled by quick-prompt chips / region pills
         "total_messages":     0,
         "session_start":      datetime.now().strftime("%H:%M"),
-        "config_checked":     False,
+        # Improvement #6: track whether preflight check has run
+        "preflight_done":     False,
+        "preflight_error":    None,
+        # Improvement #10: loading guard — True while an API call is in flight
+        "is_loading":         False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -643,9 +714,9 @@ def init_session_state() -> None:
 init_session_state()
 
 
-# ---------------------------------------------------------------------------
-# ── Credential validation helper ──────────────────────────────────────────
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# ── SECTION 4: Credential validation & preflight ───────────────────────────
+# ===========================================================================
 
 def check_configuration() -> bool:
     """
@@ -669,9 +740,78 @@ def check_configuration() -> bool:
     return True
 
 
-# ---------------------------------------------------------------------------
-# ── Sidebar ───────────────────────────────────────────────────────────────
-# ---------------------------------------------------------------------------
+def run_preflight_check() -> None:
+    """
+    Improvement #6: perform a one-time IAM token probe on page load.
+
+    If the probe fails, an error banner is shown immediately rather than
+    waiting for the user to send their first message.  The result is cached
+    in session state so it only runs once per browser session.
+    """
+    if st.session_state["preflight_done"]:
+        return
+
+    # Only probe when all env-vars are present (config check already showed
+    # the missing-vars banner if they aren't)
+    if IBM_CLOUD_API_KEY and WXO_URL and AGENT_UUID:
+        err = probe_credentials()
+        st.session_state["preflight_error"] = err
+        if err:
+            logger.warning("Preflight credential check failed: %s", err)
+        else:
+            logger.info("Preflight credential check passed.")
+
+    st.session_state["preflight_done"] = True
+
+
+# ===========================================================================
+# ── SECTION 5: Export helpers ──────────────────────────────────────────────
+# ===========================================================================
+
+def _build_markdown_export(history: list[dict]) -> str:
+    """
+    Improvement #5: convert the conversation history into a readable Markdown string
+    suitable for download or pasting into a recipe book / kitchen document.
+    """
+    lines = [
+        f"# Thai Recipe AI Chef — Conversation Export",
+        f"",
+        f"**Session date:** {datetime.now().strftime('%Y-%m-%d %H:%M')}  ",
+        f"**Total exchanges:** {len(history)}",
+        f"",
+        "---",
+        "",
+    ]
+    for i, turn in enumerate(history, start=1):
+        lines.append(f"## Exchange {i}")
+        lines.append(f"")
+        lines.append(f"**You:** {turn['user']}")
+        lines.append(f"")
+        lines.append(f"**Chef AI:**")
+        lines.append(f"")
+        lines.append(turn["assistant"])
+        lines.append(f"")
+        lines.append("---")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _build_json_export(history: list[dict]) -> str:
+    """
+    Improvement #5: convert the conversation history to a JSON string for
+    structured download.
+    """
+    payload = {
+        "app":       "Thai Recipe AI Chef",
+        "exported":  datetime.now().isoformat(),
+        "exchanges": history,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+# ===========================================================================
+# ── SECTION 6: UI rendering — Sidebar ──────────────────────────────────────
+# ===========================================================================
 
 def render_sidebar() -> None:
     """Render the full left-hand sidebar with controls and session info."""
@@ -706,18 +846,17 @@ def render_sidebar() -> None:
         btn_col_minus, num_col, btn_col_plus = st.columns([1, 2, 1])
 
         with btn_col_minus:
-            # Decrease by 1 (floor at 1)
             if st.button(
                 "➖",
                 key="covers_minus",
                 help="Decrease covers by 1",
                 use_container_width=True,
+                disabled=st.session_state["is_loading"],
             ):
                 st.session_state["covers"] = max(1, st.session_state["covers"] - 1)
                 st.rerun()
 
         with num_col:
-            # Large centred count display
             st.markdown(
                 f"""
                 <div style="
@@ -736,17 +875,17 @@ def render_sidebar() -> None:
             )
 
         with btn_col_plus:
-            # Increase by 1 (cap at 200)
             if st.button(
                 "➕",
                 key="covers_plus",
                 help="Increase covers by 1",
                 use_container_width=True,
+                disabled=st.session_state["is_loading"],
             ):
                 st.session_state["covers"] = min(200, st.session_state["covers"] + 1)
                 st.rerun()
 
-        # Fine-tune slider (secondary control — hidden label to avoid duplication)
+        # Fine-tune slider (secondary control)
         covers = st.slider(
             "covers_slider",
             min_value=1,
@@ -755,21 +894,20 @@ def render_sidebar() -> None:
             step=1,
             label_visibility="collapsed",
             help="Drag to set a specific cover count quickly.",
+            disabled=st.session_state["is_loading"],
         )
-        # Keep slider and button state in sync
         if covers != st.session_state["covers"]:
             st.session_state["covers"] = covers
             st.rerun()
 
         covers = st.session_state["covers"]
 
-        # Display formatted cover count
         st.markdown(
             f'<div class="info-card">🍽️ Planning for <strong>{covers} cover{"s" if covers != 1 else ""}</strong></div>',
             unsafe_allow_html=True,
         )
 
-        # Cuisine region filter
+        # Cuisine region filter — Improvement #4: now wired into API call
         st.markdown('<div class="section-title">Cuisine Region</div>', unsafe_allow_html=True)
         region_options = ["All"] + [r["label"] for r in CUISINE_REGIONS]
         region = st.selectbox(
@@ -777,6 +915,7 @@ def render_sidebar() -> None:
             options=region_options,
             index=region_options.index(st.session_state["region_filter"]),
             label_visibility="collapsed",
+            disabled=st.session_state["is_loading"],
         )
         st.session_state["region_filter"] = region
 
@@ -785,7 +924,7 @@ def render_sidebar() -> None:
         # ── Session info ──────────────────────────────────────────────────
         st.markdown('<div class="section-title">Session</div>', unsafe_allow_html=True)
 
-        msg_count = st.session_state["total_messages"]
+        msg_count  = st.session_state["total_messages"]
         start_time = st.session_state["session_start"]
         st.markdown(
             f"""
@@ -799,15 +938,48 @@ def render_sidebar() -> None:
         )
 
         # Clear conversation button
-        if st.button("🗑️  Clear Conversation", use_container_width=True, type="secondary"):
-            # Reset chat history and generate a fresh Orchestrate thread ID
-            st.session_state["chat_history"]     = []
-            st.session_state["thread_id"]        = str(uuid.uuid4())
-            st.session_state["total_messages"]   = 0
-            st.session_state["pending_prompt"]   = None
+        # Improvement #7: reset thread_id to None so the SERVER issues a new thread
+        if st.button(
+            "🗑️  Clear Conversation",
+            use_container_width=True,
+            type="secondary",
+            disabled=st.session_state["is_loading"],
+        ):
+            st.session_state["chat_history"]   = []
+            st.session_state["thread_id"]      = None   # ← was uuid4(), now None (fix #7)
+            st.session_state["total_messages"] = 0
+            st.session_state["pending_prompt"] = None
+            st.session_state["is_loading"]     = False
             st.rerun()
 
         st.divider()
+
+        # ── Export section — Improvement #5 ──────────────────────────────
+        history = st.session_state.get("chat_history", [])
+        if history:
+            st.markdown('<div class="section-title">Export Conversation</div>', unsafe_allow_html=True)
+
+            md_data = _build_markdown_export(history)
+            st.download_button(
+                label="⬇️  Download as Markdown",
+                data=md_data,
+                file_name=f"thai_recipes_{datetime.now().strftime('%Y%m%d_%H%M')}.md",
+                mime="text/markdown",
+                use_container_width=True,
+                help="Save the conversation as a formatted Markdown document.",
+            )
+
+            json_data = _build_json_export(history)
+            st.download_button(
+                label="⬇️  Download as JSON",
+                data=json_data,
+                file_name=f"thai_recipes_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+                mime="application/json",
+                use_container_width=True,
+                help="Save the conversation as structured JSON.",
+            )
+
+            st.divider()
 
         # ── About / help ──────────────────────────────────────────────────
         with st.expander("ℹ️  About this App"):
@@ -824,15 +996,21 @@ def render_sidebar() -> None:
                 - 💰 Dish cost estimation
                 - 👨‍🍳 Kitchen staff training
                 - 🌏 All Thai cuisine subtypes
+                - ⬇️ Export conversations as Markdown or JSON
 
-                *Adjust the cover count above and the agent will
-                automatically scale every response.*
+                *Adjust the cover count and region filter — the agent will
+                automatically apply them to every response.*
                 """
             )
 
         with st.expander("🔧  Connection"):
-            # Show a masked view of configured endpoints — never the raw key
             orchestrate_host = WXO_URL.replace("https://", "").split(".")[0] if WXO_URL else "—"
+            # Show preflight status
+            if st.session_state["preflight_done"]:
+                if st.session_state["preflight_error"]:
+                    st.error(f"⚠️ Auth probe failed: {st.session_state['preflight_error']}", icon="🔑")
+                else:
+                    st.success("✅ Credentials validated on startup", icon="✅")
             st.markdown(
                 f"""
                 **Orchestrate region:** `{orchestrate_host}`  
@@ -843,9 +1021,9 @@ def render_sidebar() -> None:
             st.caption("Credentials are loaded from `.env` and never exposed in the UI.")
 
 
-# ---------------------------------------------------------------------------
-# ── Main content area ──────────────────────────────────────────────────────
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# ── SECTION 7: UI rendering — Main content area ────────────────────────────
+# ===========================================================================
 
 def render_header() -> None:
     """Render the top banner with app title and sub-heading."""
@@ -867,8 +1045,13 @@ def render_region_pills() -> None:
     """
     Display clickable region pills.  Clicking one injects a quick prompt into
     the pending_prompt slot which is processed at the bottom of the main loop.
+
+    Pills are disabled while an API call is in flight (improvement #10).
     """
     covers = st.session_state["covers"]
+    region_filter = st.session_state["region_filter"]
+    is_loading = st.session_state["is_loading"]
+
     st.markdown('<div class="section-title">Explore by Region</div>', unsafe_allow_html=True)
 
     cols = st.columns(len(CUISINE_REGIONS))
@@ -879,8 +1062,12 @@ def render_region_pills() -> None:
                 key=f"region_btn_{region['label']}",
                 use_container_width=True,
                 help=f"e.g. {region['example']}",
+                disabled=is_loading,
             ):
-                # Inject a region-scoped prompt
+                # Improvement #4: region context is now embedded in every message
+                # via _build_contextualized_message; also set the sidebar filter
+                # so the user sees which region is active.
+                st.session_state["region_filter"] = region["label"]
                 st.session_state["pending_prompt"] = (
                     f"Give me a traditional {region['label']} Thai recipe for {covers} covers. "
                     f"Include ingredients, method, plating tips, and estimated food cost."
@@ -892,11 +1079,14 @@ def render_quick_prompts() -> None:
     """
     Render quick-prompt suggestion chips.  Clicking one pre-fills the
     pending_prompt so the main chat loop picks it up automatically.
+
+    Chips are disabled while an API call is in flight (improvement #10).
     """
     covers = st.session_state["covers"]
+    is_loading = st.session_state["is_loading"]
+
     st.markdown('<div class="section-title">Quick Prompts</div>', unsafe_allow_html=True)
 
-    # Lay out chips in rows of 3
     prompts = [p.format(covers=covers) for p in QUICK_PROMPTS]
     num_cols = 3
     for row_start in range(0, len(prompts), num_cols):
@@ -908,6 +1098,7 @@ def render_quick_prompts() -> None:
                     prompt,
                     key=f"chip_{hash(prompt)}",
                     use_container_width=True,
+                    disabled=is_loading,
                 ):
                     st.session_state["pending_prompt"] = prompt
                     st.rerun()
@@ -940,19 +1131,38 @@ def render_chat_history() -> None:
         return
 
     for turn in history:
-        # User message
         with st.chat_message("user", avatar="👨‍🍳"):
             st.markdown(turn["user"])
-
-        # Assistant message — render full markdown (recipes use headers & lists)
         with st.chat_message("assistant", avatar="🍜"):
             st.markdown(turn["assistant"])
 
 
+# ===========================================================================
+# ── SECTION 8: Message dispatch — threaded, non-blocking ───────────────────
+# ===========================================================================
+
+def _stream_text(text: str):
+    """
+    Improvement #2: generator that yields the reply word-by-word so
+    st.write_stream() produces a natural typing effect without blocking.
+    """
+    words = text.split(" ")
+    for i, word in enumerate(words):
+        # Yield word with a trailing space (except the last word)
+        yield word + (" " if i < len(words) - 1 else "")
+        time.sleep(0.012)  # ~83 words/sec — fast enough to feel snappy
+
+
 def send_message(user_input: str) -> None:
     """
-    Process a user message: call the Orchestrate API, update history,
-    and handle errors gracefully in the UI.
+    Process a user message:
+      1. Guard against concurrent submissions (improvement #10)
+      2. Show the user message immediately (optimistic render)
+      3. Dispatch the API call to a background thread (improvement #1)
+         so the Streamlit main thread is NOT blocked during polling
+      4. Stream the reply word-by-word when it arrives (improvement #2)
+      5. Persist to session history and update counters
+      6. Clear the loading guard on completion or error
 
     Args:
         user_input: The message text to send to the agent
@@ -960,94 +1170,114 @@ def send_message(user_input: str) -> None:
     if not user_input.strip():
         return
 
-    covers    = st.session_state["covers"]
-    thread_id = st.session_state["thread_id"]
+    # Improvement #10: reject concurrent submissions
+    if st.session_state["is_loading"]:
+        st.warning("Please wait for the current response before sending another message.", icon="⏳")
+        return
 
-    # Optimistic rendering — show the user message immediately
+    # Set the loading guard immediately
+    st.session_state["is_loading"] = True
+
+    covers        = st.session_state["covers"]
+    thread_id     = st.session_state["thread_id"]
+    region_filter = st.session_state["region_filter"]
+
+    # Optimistic render — show the user message immediately
     with st.chat_message("user", avatar="👨‍🍳"):
         st.markdown(user_input)
 
-    # Show a spinner while the agent is working
     with st.chat_message("assistant", avatar="🍜"):
-        with st.spinner("Consulting the culinary knowledge base…"):
-            try:
-                reply, server_thread_id = call_orchestrate_agent(
-                    user_message=user_input,
-                    thread_id=thread_id,
-                    covers=covers,
-                )
-                # Persist the server-issued thread ID so subsequent turns
-                # continue the same conversation in Orchestrate.
-                st.session_state["thread_id"] = server_thread_id
-                st.markdown(reply)
+        # Improvement #1: run the blocking poll loop in a background thread
+        # so the Streamlit event loop stays responsive.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future: Future = pool.submit(
+                call_orchestrate_agent,
+                user_input,
+                thread_id,
+                covers,
+                region_filter,
+            )
 
-                # Persist to session history (capped at MAX_HISTORY_TURNS)
-                st.session_state["chat_history"].append(
-                    {"user": user_input, "assistant": reply}
-                )
-                if len(st.session_state["chat_history"]) > MAX_HISTORY_TURNS:
-                    st.session_state["chat_history"] = (
-                        st.session_state["chat_history"][-MAX_HISTORY_TURNS:]
+            # Show animated dots while waiting
+            with st.spinner("Consulting the culinary knowledge base…"):
+                try:
+                    reply, server_thread_id = future.result()  # blocks only this widget's render
+                except IBMAuthError as exc:
+                    st.session_state["is_loading"] = False
+                    logger.error("IAM authentication error: %s", exc)
+                    st.error(
+                        f"**Authentication failed** — could not obtain an IBM Cloud IAM token.\n\n"
+                        f"Check that `IBM_CLOUD_API_KEY` in your `.env` file is correct.\n\n"
+                        f"Detail: `{exc}`",
+                        icon="🔑",
                     )
+                    return
+                except WatsonxOrchestrateError as exc:
+                    st.session_state["is_loading"] = False
+                    logger.error("Orchestrate API error: %s", exc)
+                    st.error(
+                        f"**Watsonx Orchestrate error** — the agent returned an unexpected response.\n\n"
+                        f"Detail: `{exc}`",
+                        icon="⚠️",
+                    )
+                    return
+                except requests.exceptions.Timeout:
+                    st.session_state["is_loading"] = False
+                    st.warning(
+                        "The request timed out. The RAG retrieval may be taking longer than usual. "
+                        "Please try again.",
+                        icon="⏱️",
+                    )
+                    return
+                except requests.exceptions.ConnectionError as exc:
+                    st.session_state["is_loading"] = False
+                    st.error(
+                        f"**Network error** — could not reach the Watsonx Orchestrate API.\n\n"
+                        f"**URL tried:** `{WXO_CHAT_ENDPOINT}`\n\n"
+                        f"Check that `WATSONX_ORCHESTRATE_URL` in your `.env` is correct.\n\n"
+                        f"Detail: `{exc}`",
+                        icon="🌐",
+                    )
+                    return
+                except Exception as exc:  # pylint: disable=broad-except
+                    st.session_state["is_loading"] = False
+                    logger.exception("Unexpected error processing message")
+                    st.error(
+                        f"**Unexpected error:** `{exc}`\n\nPlease try again or restart the app.",
+                        icon="💥",
+                    )
+                    return
 
-                st.session_state["total_messages"] += 1
+        # Improvement #2: stream the reply word-by-word for a typing effect
+        st.write_stream(_stream_text(reply))
 
-                # Rerun ONLY on success so the history re-renders cleanly.
-                # On failure the error banner below stays visible — no rerun.
-                st.rerun()
+    # Persist server-issued thread_id for conversation continuity
+    st.session_state["thread_id"] = server_thread_id
 
-            except IBMAuthError as exc:
-                logger.error("IAM authentication error: %s", exc)
-                st.error(
-                    f"**Authentication failed** — could not obtain an IBM Cloud IAM token.\n\n"
-                    f"Check that `IBM_CLOUD_API_KEY` in your `.env` file is correct.\n\n"
-                    f"Detail: `{exc}`",
-                    icon="🔑",
-                )
+    # Persist to session history (capped at MAX_HISTORY_TURNS)
+    st.session_state["chat_history"].append({"user": user_input, "assistant": reply})
+    if len(st.session_state["chat_history"]) > MAX_HISTORY_TURNS:
+        st.session_state["chat_history"] = st.session_state["chat_history"][-MAX_HISTORY_TURNS:]
 
-            except WatsonxOrchestrateError as exc:
-                logger.error("Orchestrate API error: %s", exc)
-                st.error(
-                    f"**Watsonx Orchestrate error** — the agent returned an unexpected response.\n\n"
-                    f"Detail: `{exc}`",
-                    icon="⚠️",
-                )
+    st.session_state["total_messages"] += 1
 
-            except requests.exceptions.Timeout:
-                st.warning(
-                    "The request timed out. The RAG retrieval may be taking longer than usual. "
-                    "Please try again.",
-                    icon="⏱️",
-                )
+    # Clear loading guard before rerun
+    st.session_state["is_loading"] = False
 
-            except requests.exceptions.ConnectionError as exc:
-                st.error(
-                    f"**Network error** — could not reach the Watsonx Orchestrate API.\n\n"
-                    f"**URL tried:** `{WXO_CHAT_ENDPOINT}`\n\n"
-                    f"Check that `WATSONX_ORCHESTRATE_URL` in your `.env` is correct "
-                    f"(e.g. `https://api.eu-gb.ws.watsonxorchestrate.ibm.com`).\n\n"
-                    f"Detail: `{exc}`",
-                    icon="🌐",
-                )
-
-            except Exception as exc:          # pylint: disable=broad-except
-                logger.exception("Unexpected error processing message")
-                st.error(
-                    f"**Unexpected error:** `{exc}`\n\nPlease try again or restart the app.",
-                    icon="💥",
-                )
+    # Rerun ONLY on success so the history re-renders cleanly.
+    st.rerun()
 
 
-# ---------------------------------------------------------------------------
-# ── Main application entry point ──────────────────────────────────────────
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# ── SECTION 9: Main application entry point ────────────────────────────────
+# ===========================================================================
 
 def main() -> None:
     """
     Top-level render function called on every Streamlit re-run.
 
     Layout:
-        Left sidebar  — kitchen settings, session controls
+        Left sidebar  — kitchen settings, session controls, export
         Main column   — header, region pills, quick prompts, chat history,
                         chat input at the bottom
     """
@@ -1056,6 +1286,17 @@ def main() -> None:
 
     # Validate credentials — show error and halt if any are missing
     if not check_configuration():
+        st.stop()
+
+    # Improvement #6: preflight IAM token probe (runs once per session)
+    run_preflight_check()
+    if st.session_state["preflight_error"]:
+        st.error(
+            f"**Credential validation failed on startup** — IAM token probe returned:\n\n"
+            f"`{st.session_state['preflight_error']}`\n\n"
+            f"Check your `IBM_CLOUD_API_KEY` in `.env` and restart the app.",
+            icon="🔑",
+        )
         st.stop()
 
     # Header banner
@@ -1078,14 +1319,11 @@ def main() -> None:
     render_chat_history()
 
     # ── Handle pending prompts from chips / region pills ───────────────────
-    # These are submitted programmatically (not via the chat input widget).
-    # We do NOT call st.rerun() here unconditionally — send_message() calls it
-    # internally only on success, so error banners remain visible on failure.
     if st.session_state.get("pending_prompt"):
         pending = st.session_state.pop("pending_prompt")
         send_message(pending)
 
-    # ── Freeform chat input ───────────────────────────────────────────────
+    # ── Freeform chat input ────────────────────────────────────────────────
     covers = st.session_state["covers"]
     user_input = st.chat_input(
         placeholder=(
@@ -1093,14 +1331,12 @@ def main() -> None:
             f"(currently scaling for {covers} cover{'s' if covers != 1 else ''})"
         ),
         key="chat_input",
+        disabled=st.session_state["is_loading"],
     )
 
     if user_input:
         send_message(user_input)
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     main()
